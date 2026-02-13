@@ -14,6 +14,8 @@ pub enum AppError {
     Serde(#[from] serde_json::Error),
     #[error("Invalid asset: {0}")]
     InvalidAsset(String),
+    #[error("API error: {0}")]
+    ApiError(String),
 }
 
 #[derive(ValueEnum, Clone, Debug, PartialEq)]
@@ -86,8 +88,15 @@ pub async fn get_ticker_price(exchange: &str, symbol: &str) -> Result<TickerPric
     let client = reqwest::Client::builder()
         .user_agent("rust-client")
         .build()?;
-    let response = client.get(url).send().await?.json::<TickerPrice>().await?;
-    Ok(response)
+    let response = client.get(url).send().await?;
+
+    if !response.status().is_success() {
+        let error_text = response.text().await?;
+        return Err(AppError::ApiError(error_text));
+    }
+
+    let ticker = response.json::<TickerPrice>().await?;
+    Ok(ticker)
 }
 
 pub async fn get_24hr_stats(exchange: &str, symbol: &str) -> Result<Ticker24hr, AppError> {
@@ -95,8 +104,15 @@ pub async fn get_24hr_stats(exchange: &str, symbol: &str) -> Result<Ticker24hr, 
     let client = reqwest::Client::builder()
         .user_agent("rust-client")
         .build()?;
-    let response = client.get(url).send().await?.json::<Ticker24hr>().await?;
-    Ok(response)
+    let response = client.get(url).send().await?;
+
+    if !response.status().is_success() {
+        let error_text = response.text().await?;
+        return Err(AppError::ApiError(error_text));
+    }
+
+    let stats = response.json::<Ticker24hr>().await?;
+    Ok(stats)
 }
 
 #[derive(Parser, Debug)]
