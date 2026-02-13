@@ -16,6 +16,14 @@ pub enum AppError {
     InvalidAsset(String),
     #[error("API error: {0}")]
     ApiError(String),
+    #[error("Binance error: {msg} (code {code})")]
+    Binance { code: i32, msg: String },
+}
+
+#[derive(Deserialize, Debug)]
+pub struct BinanceError {
+    pub code: i32,
+    pub msg: String,
 }
 
 #[derive(ValueEnum, Clone, Debug, PartialEq)]
@@ -92,6 +100,12 @@ pub async fn get_ticker_price(exchange: &str, symbol: &str) -> Result<TickerPric
 
     if !response.status().is_success() {
         let error_text = response.text().await?;
+        if let Ok(binance_err) = serde_json::from_str::<BinanceError>(&error_text) {
+            return Err(AppError::Binance {
+                code: binance_err.code,
+                msg: binance_err.msg,
+            });
+        }
         return Err(AppError::ApiError(error_text));
     }
 
@@ -108,6 +122,12 @@ pub async fn get_24hr_stats(exchange: &str, symbol: &str) -> Result<Ticker24hr, 
 
     if !response.status().is_success() {
         let error_text = response.text().await?;
+        if let Ok(binance_err) = serde_json::from_str::<BinanceError>(&error_text) {
+            return Err(AppError::Binance {
+                code: binance_err.code,
+                msg: binance_err.msg,
+            });
+        }
         return Err(AppError::ApiError(error_text));
     }
 
