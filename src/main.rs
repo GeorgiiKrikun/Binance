@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use thiserror::Error;
 
@@ -59,13 +60,13 @@ impl FromStr for Asset {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct TickerPrice {
     pub symbol: String,
     pub price: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Ticker24hr {
     pub symbol: String,
@@ -89,6 +90,127 @@ pub struct Ticker24hr {
     pub first_id: i64,
     pub last_id: i64,
     pub count: u64,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum Decision {
+    Buy,
+    Sell,
+    Wait,
+}
+
+impl fmt::Display for Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Decision::Buy => write!(f, "BUY"),
+            Decision::Sell => write!(f, "SELL"),
+            Decision::Wait => write!(f, "WAIT"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MarketData {
+    pub ticker: TickerPrice,
+    pub stats: Ticker24hr,
+}
+
+pub trait TradingStrategy: Send + Sync {
+    fn decide(&self, data: &MarketData) -> Decision;
+    fn name(&self) -> &str;
+}
+
+pub struct SimpleStrategy;
+
+impl TradingStrategy for SimpleStrategy {
+    fn name(&self) -> &str {
+        "SimpleMovingAverage"
+    }
+
+    fn decide(&self, data: &MarketData) -> Decision {
+        let current_price: f64 = data.ticker.price.parse().unwrap_or(0.0);
+        let avg_price: f64 = data.stats.weighted_avg_price.parse().unwrap_or(0.0);
+
+        if current_price == 0.0 || avg_price == 0.0 {
+            return Decision::Wait;
+        }
+
+        if current_price < avg_price * 0.995 {
+            Decision::Buy
+        } else if current_price > avg_price * 1.005 {
+            Decision::Sell
+        } else {
+            Decision::Wait
+        }
+    }
+}
+
+pub struct TradingEngine {
+    pub strategy: Box<dyn TradingStrategy>,
+    pub balance: f64,    // Quote asset balance
+    pub position: f64,   // Base asset amount
+    pub base: Asset,
+    pub quote: Asset,
+}
+
+impl TradingEngine {
+    pub fn new(strategy: Box<dyn TradingStrategy>, balance: f64, base: Asset, quote: Asset) -> Self {
+        Self {
+            strategy,
+            balance,
+            position: 0.0,
+            base,
+            quote,
+        }
+    }
+
+    pub async fn tick(&mut self, exchange: &str) -> Result<(), AppError> {
+        let symbol = format!("{}{}", self.base, self.quote);
+
+        let ticker = get_ticker_price(exchange, &symbol).await?;
+        let stats = get_24hr_stats(exchange, &symbol).await?;
+
+        let data = MarketData { ticker, stats };
+        let decision = self.strategy.decide(&data);
+        let price: f64 = data.ticker.price.parse().unwrap_or(0.0);
+
+        self.process_decision(decision, price);
+
+        Ok(())
+    }
+
+    pub fn process_decision(&mut self, decision: Decision, price: f64) {
+        let symbol = format!("{}{}", self.base, self.quote);
+        println!("Processing {:?} for {} at price {} {}", decision, symbol, price, self.quote);
+
+        match decision {
+            Decision::Buy => {
+                if self.balance > 0.0 && price > 0.0 {
+                    let amount_to_buy = self.balance / price;
+                    self.position += amount_to_buy;
+                    println!("BUY: Executed. Bought {} {} at {} {}. New balance: 0.0 {}, position: {} {}",
+                        amount_to_buy, self.base, price, self.quote, self.quote, self.position, self.base);
+                    self.balance = 0.0;
+                } else {
+                    println!("BUY: Skipped. No balance or invalid price.");
+                }
+            }
+            Decision::Sell => {
+                if self.position > 0.0 && price > 0.0 {
+                    let credit = self.position * price;
+                    self.balance += credit;
+                    println!("SELL: Executed. Sold {} {} at {} {}. New balance: {} {}, position: 0.0 {}",
+                        self.position, self.base, price, self.quote, self.balance, self.quote, self.base);
+                    self.position = 0.0;
+                } else {
+                    println!("SELL: Skipped. No position to sell.");
+                }
+            }
+            Decision::Wait => {
+                println!("WAIT: No action taken.");
+            }
+        }
+    }
 }
 
 pub async fn get_ticker_price(exchange: &str, symbol: &str) -> Result<TickerPrice, AppError> {
@@ -149,6 +271,18 @@ struct Args {
     /// Exchange host
     #[arg(short, long, default_value_t = String::from(DEFAULT_EXCHANGE))]
     exchange: String,
+
+    /// Enable trading mode
+    #[arg(short, long, default_value_t = false)]
+    trade: bool,
+
+    /// Amount of quote currency to allocate for trading
+    #[arg(short, long, default_value_t = 100.0)]
+    amount: f64,
+
+    /// Trading interval in minutes
+    #[arg(short, long, default_value_t = 10)]
+    interval: u64,
 }
 
 #[tokio::main]
@@ -156,35 +290,133 @@ async fn main() -> Result<(), AppError> {
     let args = Args::parse();
     let symbol = format!("{}{}", args.base, args.quote);
 
-    println!("Fetching data for {} from {}...\n", symbol, args.exchange);
+    if args.trade {
+        println!("Starting trading engine for {} on {}...", symbol, args.exchange);
+        println!("Allocated balance: {} {}", args.amount, args.quote);
+        println!("Interval: {} minutes\n", args.interval);
 
-    match get_ticker_price(&args.exchange, &symbol).await {
-        Ok(ticker) => {
-            println!("--- Current Ticker Price ---");
-            println!("Symbol: {}", ticker.symbol);
-            println!("Price:  {} {}", ticker.price, args.quote);
+        let strategy = Box::new(SimpleStrategy);
+        let mut engine = TradingEngine::new(strategy, args.amount, args.base.clone(), args.quote.clone());
+
+        let mut interval = tokio::time::interval(Duration::from_secs(args.interval * 60));
+
+        loop {
+            interval.tick().await;
+            if let Err(e) = engine.tick(&args.exchange).await {
+                eprintln!("Error in trading tick: {}", e);
+            }
         }
-        Err(e) => eprintln!("Error fetching ticker price: {}", e),
-    }
+    } else {
+        println!("Fetching data for {} from {}...\n", symbol, args.exchange);
 
-    println!("");
-
-    match get_24hr_stats(&args.exchange, &symbol).await {
-        Ok(stats) => {
-            println!("--- 24-Hour Statistics ---");
-            println!("Symbol:              {}", stats.symbol);
-            println!("Price Change:        {}", stats.price_change);
-            println!("Price Change %:      {}%", stats.price_change_percent);
-            println!("Weighted Avg Price:  {}", stats.weighted_avg_price);
-            println!("Last Price:          {}", stats.last_price);
-            println!("24h High:            {}", stats.high_price);
-            println!("24h Low:             {}", stats.low_price);
-            println!("24h Volume ({}):    {}", args.base, stats.volume);
-            println!("24h Volume ({}):   {}", args.quote, stats.quote_volume);
-            println!("Trade Count:         {}", stats.count);
+        match get_ticker_price(&args.exchange, &symbol).await {
+            Ok(ticker) => {
+                println!("--- Current Ticker Price ---");
+                println!("Symbol: {}", ticker.symbol);
+                println!("Price:  {} {}", ticker.price, args.quote);
+            }
+            Err(e) => eprintln!("Error fetching ticker price: {}", e),
         }
-        Err(e) => eprintln!("Error fetching 24hr stats: {}", e),
+
+        println!("");
+
+        match get_24hr_stats(&args.exchange, &symbol).await {
+            Ok(stats) => {
+                println!("--- 24-Hour Statistics ---");
+                println!("Symbol:              {}", stats.symbol);
+                println!("Price Change:        {}", stats.price_change);
+                println!("Price Change %:      {}%", stats.price_change_percent);
+                println!("Weighted Avg Price:  {}", stats.weighted_avg_price);
+                println!("Last Price:          {}", stats.last_price);
+                println!("24h High:            {}", stats.high_price);
+                println!("24h Low:             {}", stats.low_price);
+                println!("24h Volume ({}):    {}", args.base, stats.volume);
+                println!("24h Volume ({}):   {}", args.quote, stats.quote_volume);
+                println!("Trade Count:         {}", stats.count);
+            }
+            Err(e) => eprintln!("Error fetching 24hr stats: {}", e),
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simple_strategy_buy() {
+        let strategy = SimpleStrategy;
+        let data = MarketData {
+            ticker: TickerPrice {
+                symbol: "BTCUSDT".to_string(),
+                price: "90.0".to_string(),
+            },
+            stats: Ticker24hr {
+                symbol: "BTCUSDT".to_string(),
+                weighted_avg_price: "100.0".to_string(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(strategy.decide(&data), Decision::Buy);
+    }
+
+    #[test]
+    fn test_simple_strategy_sell() {
+        let strategy = SimpleStrategy;
+        let data = MarketData {
+            ticker: TickerPrice {
+                symbol: "BTCUSDT".to_string(),
+                price: "110.0".to_string(),
+            },
+            stats: Ticker24hr {
+                symbol: "BTCUSDT".to_string(),
+                weighted_avg_price: "100.0".to_string(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(strategy.decide(&data), Decision::Sell);
+    }
+
+    #[test]
+    fn test_simple_strategy_wait() {
+        let strategy = SimpleStrategy;
+        let data = MarketData {
+            ticker: TickerPrice {
+                symbol: "BTCUSDT".to_string(),
+                price: "100.0".to_string(),
+            },
+            stats: Ticker24hr {
+                symbol: "BTCUSDT".to_string(),
+                weighted_avg_price: "100.0".to_string(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(strategy.decide(&data), Decision::Wait);
+    }
+
+    #[test]
+    fn test_engine_buy_execution() {
+        let strategy: Box<dyn TradingStrategy> = Box::new(SimpleStrategy);
+        let mut engine = TradingEngine::new(strategy, 100.0, Asset::BTC, Asset::USDT);
+
+        engine.process_decision(Decision::Buy, 50.0);
+
+        assert_eq!(engine.balance, 0.0);
+        assert_eq!(engine.position, 2.0);
+    }
+
+    #[test]
+    fn test_engine_sell_execution() {
+        let strategy: Box<dyn TradingStrategy> = Box::new(SimpleStrategy);
+        let mut engine = TradingEngine::new(strategy, 0.0, Asset::BTC, Asset::USDT);
+        engine.position = 2.0;
+
+        engine.process_decision(Decision::Sell, 60.0);
+
+        assert_eq!(engine.balance, 120.0);
+        assert_eq!(engine.position, 0.0);
+    }
 }
